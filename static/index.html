@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Call Archive</title>
+<link rel="stylesheet" href="https://cdn.plyr.io/3.7.8/plyr.css">
+<link rel="stylesheet" href="https://unpkg.com/@tabler/icons-webfont@latest/dist/tabler-icons.min.css">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="login" class="login-wrap"><div class="login-card"><div class="brand-mark"><i class="ti ti-phone-call"></i></div><h1>Call Archive</h1><p class="muted">Sign in to browse recordings</p><form id="loginForm"><input id="clientPassword" type="password" placeholder="Access password" required autocomplete="current-password"><button class="primary" type="submit">Continue</button><p id="loginError" class="error"></p></form></div></div>
+<div id="app" class="app hidden">
+<header class="topbar"><div class="brand"><span class="brand-mark small"><i class="ti ti-phone-call"></i></span><span>CALL ARCHIVE</span></div><button id="logout" class="quiet logout"><i class="ti ti-logout-2"></i><span>Log out</span></button></header>
+<main class="content">
+<section id="homeView"><div class="page-heading"><div><p class="eyebrow">YOUR LIBRARY</p><h1>Call Archive</h1><p class="muted">Your recordings, all in one place.</p></div><button id="refresh" class="icon-button" aria-label="Refresh"><i class="ti ti-refresh"></i></button></div><div id="archiveList" class="archive-list"></div></section>
+<section id="starsView" class="hidden"><div class="page-heading"><div><p class="eyebrow">YOUR COLLECTION</p><h1>Starred</h1><p class="muted">Recordings you've saved.</p></div></div><div id="starList" class="recording-list"></div></section>
+<section id="recordingsView" class="hidden"><button id="back" class="back"><i class="ti ti-arrow-left"></i> All archives</button><div class="page-heading"><div><p class="eyebrow">ARCHIVE CONTENTS</p><h1 id="archiveTitle">Recordings</h1><p id="archiveMeta" class="muted"></p></div></div><div class="recordings-panel"><div class="panel-heading"><h2>Recordings</h2><span class="panel-caption">CALL HISTORY</span></div><div id="recordingList" class="recording-list"></div></div></section>
+</main>
+<nav class="bottom-nav"><button class="nav-item active" data-view="home"><i class="ti ti-home-2"></i><small>Home</small></button><button class="nav-item" data-view="stars"><i class="ti ti-star"></i><small>Starred</small></button></nav>
+<div id="playerDock" class="player-dock hidden"><div class="now-playing"><div class="play-icon"><span class="equalizer"><i></i><i></i><i></i><i></i><i></i></span></div><div class="now-text"><strong id="playerTitle">No recording selected</strong><small id="playerSub">Choose a recording to play</small></div><button id="closePlayer" class="quiet close-player" aria-label="Close player"><i class="ti ti-x"></i></button></div><audio id="audioPlayer" controls></audio></div>
+</div>
+<script src="https://cdn.plyr.io/3.7.8/plyr.polyfilled.js"></script><script src="/static/app.js"></script>
+</body></html>
