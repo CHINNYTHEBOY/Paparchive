@@ -60,7 +60,9 @@ Admin portal: `http://127.0.0.1:8000/upload-portal`
 
 - ZIP upload limit: 1 GiB.
 - Audio file limit: 50 MiB per recording by default (Supabase Free standard upload limit).
-- Only `.mp3` and `.ogg` files are imported. ZIP paths are discarded.
+- Only `.mp3` and `.ogg` files are imported. ZIP paths are discarded. OGG files are converted to MP3 with FFmpeg before they are added to the archive.
+- The ZIP is first saved in private Supabase Storage. The API then returns an upload-job ID; extraction/conversion continues in a background task and its status is persisted in Firestore (`upload_jobs`). The admin portal polls this status. Pending jobs can be resumed after an app restart while their staging ZIP remains in storage.
+- The supplied `render.yaml` installs FFmpeg. The Supabase bucket must allow ZIP staging objects up to the maximum ZIP upload size. If the bucket is still limited to 50 MiB, ZIPs larger than that will be rejected by Supabase even though the app limit is 1 GiB.
 - Duration is read with Mutagen where the file codec is supported; unknown durations display as `—`.
 - Filenames such as `20261213_222338.364+0530_in_+917355962399` are parsed into date/time, timezone, direction and phone number.
 - Playback uses short-lived signed URLs; the bucket remains private.

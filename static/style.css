@@ -20,3 +20,37 @@
 .row-play{display:flex;align-items:center;justify-content:center;position:relative;padding:0;line-height:1}
 .row-play::before{content:"▶";display:block;width:auto;height:auto;margin:0 0 0 1px;border:0;background:none;color:currentColor;font-family:Arial,sans-serif;font-size:12px;font-weight:700;line-height:1;transform:translateX(0);}
 .row-play.is-playing::before{content:"";width:11px;height:12px;margin:0;border:0;border-radius:2px;background:linear-gradient(to right,currentColor 0 3px,transparent 3px 8px,currentColor 8px 11px);box-shadow:none;transform:none}
+
+/* Recording action controls */
+.download-button{width:28px;height:28px;display:grid;place-items:center;flex:none;border-radius:50%;color:#78827b;text-decoration:none;font-size:16px;transition:color .16s,background .16s}
+.download-button:hover,.download-button:focus-visible{color:var(--green);background:rgba(22,199,106,.12);outline:none}
+.star-button{width:28px;height:28px;display:grid;place-items:center;border-radius:50%;transition:color .12s,background .12s,transform .12s}
+.star-button i{line-height:1}
+.star-button.starred{color:var(--green);background:rgba(22,199,106,.12)}
+.star-button:active{transform:scale(.9)}
+.row-play{display:grid;place-items:center}
+.row-play::before{content:"";display:block;width:0;height:0;margin-left:2px;border-top:5px solid transparent;border-bottom:5px solid transparent;border-left:7px solid currentColor;border-radius:1px;transform:scale(.94)}
+.row-play.is-playing::before{width:8px;height:10px;margin:0;border:0;border-radius:1.5px;background:linear-gradient(to right,currentColor 0 2.5px,transparent 2.5px 5.5px,currentColor 5.5px 8px);box-shadow:none}
+@media(max-width:520px){.download-button{width:25px;height:25px;font-size:15px}}
+
+.logout>i{font-size:22px}.logout{gap:9px}
+
+/* Call Logs action controls: keep all actions visible at every viewport width. */
+.recording-row{gap:10px;min-width:0}
+.rec-info{flex:1 1 auto;min-width:0}
+.duration{flex:0 0 auto;margin-left:0}
+.row-play{width:34px;height:34px;flex:0 0 34px;border:1px solid rgba(22,199,106,.55);background:rgba(22,199,106,.14);color:#42e58d}
+.row-play .play-glyph{display:block;width:0;height:0;margin-left:3px;border-top:7px solid transparent;border-bottom:7px solid transparent;border-left:10px solid currentColor;border-radius:2px}
+.row-play.is-playing .play-glyph{width:11px;height:13px;margin:0;border:0;border-radius:2px;background:linear-gradient(to right,currentColor 0 3px,transparent 3px 8px,currentColor 8px 11px)}
+.download-button{width:auto;min-width:34px;height:34px;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:0 7px;border:1px solid rgba(125,139,130,.2);border-radius:9px;color:#aab5ad;font-size:16px}
+.download-button .download-label{font-size:10px;font-weight:650;letter-spacing:.01em}
+.download-button:hover,.download-button:focus-visible{border-color:var(--green);color:var(--green);background:rgba(22,199,106,.1)}
+.star-button{width:34px;height:34px;flex:0 0 34px;padding:0;font-size:19px;color:#8c9890;display:grid;place-items:center;border-radius:9px;transition:none}
+.star-button.starred{color:var(--green);background:rgba(22,199,106,.13)}
+.star-button i{font-size:19px;line-height:1}
+.logout{min-height:40px;padding:7px 11px;gap:9px;font-size:13px;border:1px solid rgba(125,139,130,.2);border-radius:10px}
+.logout>i{font-size:24px;line-height:1}
+.logout span{font-size:12px;font-weight:650}
+.logout:hover{border-color:var(--green);background:rgba(22,199,106,.08);color:var(--green)}
+@media(max-width:520px){.recording-row{gap:7px}.duration{font-size:10px}.row-play{width:30px;height:30px;flex-basis:30px}.download-button{min-width:30px;width:30px;height:30px;padding:0}.download-button .download-label{display:none}.star-button{width:30px;height:30px;flex-basis:30px}.logout{min-width:40px;min-height:40px;justify-content:center}.logout>i{font-size:25px}.logout span{display:none}}
+.row-play::before{content:none!important;display:none!important}

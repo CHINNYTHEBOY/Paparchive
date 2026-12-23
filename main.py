@@ -1,9 +1,9 @@
-import os, re, uuid, zipfile, shutil, json, hmac
+import os, re, uuid, zipfile, shutil, json, hmac, subprocess, threading, time
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
-from fastapi import FastAPI, Request, UploadFile, File, HTTPException
+from fastapi import FastAPI, Request, UploadFile, File, HTTPException, BackgroundTasks
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
@@ -44,8 +44,10 @@ app.add_middleware(SessionMiddleware, secret_key=secret, same_site='lax', https_
 app.mount('/static', StaticFiles(directory=BASE / 'static'), name='static')
 
 FILENAME_RE = re.compile(r'^(\d{8})_(\d{6})(?:\.(\d+))?([+-]\d{4})_(in|out)_([+\d]+)$', re.I)
-MAX_ZIP_BYTES = 1024 * 1024 * 1024
 MAX_AUDIO_BYTES = int(os.getenv('MAX_AUDIO_BYTES', str(50 * 1024 * 1024)))
+MAX_ZIP_BYTES = int(os.getenv('MAX_ZIP_BYTES', str(1024 * 1024 * 1024)))
+JOB_LOCK = threading.Lock()
+ACTIVE_JOBS = set()
 
 
 def require_role(request: Request, role: str):
@@ -118,7 +120,7 @@ def logout(request: Request): request.session.clear(); return {'ok': True}
 def archives(request: Request):
     require_role(request, 'client')
     docs = fs.collection('archives').order_by('uploaded_at', direction=firestore.Query.DESCENDING).stream()
-    return [{'id': d.id, **d.to_dict()} for d in docs]
+    return [{'id': d.id, **d.to_dict()} for d in docs if (d.to_dict() or {}).get('status', 'ready') == 'ready']
 
 @app.get('/api/archives/{archive_id}/recordings')
 def recordings(archive_id: str, request: Request):
@@ -128,21 +130,29 @@ def recordings(archive_id: str, request: Request):
     docs = fs.collection('recordings').where('archive_id', '==', archive_id).stream()
     rows = [{'id': d.id, **d.to_dict()} for d in docs]
     rows.sort(key=lambda r: r.get('call_time') or '')
-    return [{k: r.get(k) for k in ('id','filename','phone','direction','call_time','duration')} | {'url': f"/api/recordings/{r['id']}/audio"} for r in rows]
+    return [{k: r.get(k) for k in ('id','filename','phone','direction','call_time','duration')} | {'url': f"/api/recordings/{r['id']}/audio", 'download_url': f"/api/recordings/{r['id']}/download"} for r in rows]
 
-@app.get('/api/recordings/{recording_id}/audio')
-def audio(recording_id: str, request: Request):
+def signed_recording_url(recording_id: str, request: Request, download: bool = False):
     require_role(request, 'client')
     doc = recording_ref(recording_id).get()
     if not doc.exists: raise HTTPException(404, 'Recording not found')
     data = doc.to_dict()
     try:
-        signed = supabase.storage.from_(SUPABASE_BUCKET).create_signed_url(data['storage_path'], 60 * 5)
+        options = {'download': Path(data.get('filename') or 'recording.mp3').name} if download else None
+        signed = supabase.storage.from_(SUPABASE_BUCKET).create_signed_url(data['storage_path'], 60 * 60, options) if options else supabase.storage.from_(SUPABASE_BUCKET).create_signed_url(data['storage_path'], 60 * 60)
         url = signed.get('signedURL') or signed.get('signedUrl')
         if not url: raise RuntimeError('No signed URL returned')
         return RedirectResponse(url, status_code=302)
     except Exception as exc:
         raise HTTPException(502, f'Could not create private audio link: {exc}')
+
+@app.get('/api/recordings/{recording_id}/audio')
+def audio(recording_id: str, request: Request):
+    return signed_recording_url(recording_id, request)
+
+@app.get('/api/recordings/{recording_id}/download')
+def download_recording(recording_id: str, request: Request):
+    return signed_recording_url(recording_id, request, download=True)
 
 @app.get('/api/stars')
 def get_stars(request: Request):
@@ -163,7 +173,7 @@ def starred_recordings(request: Request):
         doc = recording_ref(rid).get()
         if doc.exists:
             r = doc.to_dict()
-            result.append({'id': rid, 'filename': r.get('filename'), 'phone': r.get('phone'), 'direction': r.get('direction'), 'call_time': r.get('call_time'), 'duration': r.get('duration'), 'url': f'/api/recordings/{rid}/audio'})
+            result.append({'id': rid, 'filename': r.get('filename'), 'phone': r.get('phone'), 'direction': r.get('direction'), 'call_time': r.get('call_time'), 'duration': r.get('duration'), 'url': f'/api/recordings/{rid}/audio', 'download_url': f'/api/recordings/{rid}/download'})
     return result
 
 @app.put('/api/stars/{recording_id}')
@@ -177,71 +187,134 @@ def set_star(recording_id: str, request: Request):
     else: ref.set({'client_id': uid, 'recording_id': recording_id, 'created_at': datetime.now(timezone.utc).isoformat()})
     return {'ok': True}
 
-@app.post('/api/admin/upload')
-async def upload_zip(request: Request, file: UploadFile = File(...)):
-    require_role(request, 'admin')
-    if not file.filename or not file.filename.lower().endswith('.zip'):
-        raise HTTPException(400, 'Please upload a .zip file.')
-    archive_id = str(uuid.uuid4())
-    temp_zip = TMP_DIR / f'{archive_id}.zip'
-    work_dir = TMP_DIR / archive_id
+def update_job(job_id: str, **fields):
+    fs.collection('upload_jobs').document(job_id).set(fields, merge=True)
+
+
+def process_upload_job(job_id: str):
+    with JOB_LOCK:
+        if job_id in ACTIVE_JOBS: return
+        ACTIVE_JOBS.add(job_id)
+    job_ref = fs.collection('upload_jobs').document(job_id)
+    job = job_ref.get().to_dict() or {}
+    stage_path = job.get('staging_path')
+    work_dir = TMP_DIR / f'job_{job_id}'
+    zip_path = TMP_DIR / f'{job_id}.zip'
     work_dir.mkdir(parents=True, exist_ok=True)
     uploaded_paths = []
+    archive_created = False
     try:
-        size = 0
-        with temp_zip.open('wb') as out:
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
-                if size > MAX_ZIP_BYTES: raise HTTPException(413, 'ZIP exceeds the 1 GB upload limit.')
-                out.write(chunk)
+        update_job(job_id, status='processing', stage='Downloading uploaded ZIP', percent=0, updated_at=datetime.now(timezone.utc).isoformat())
+        raw = supabase.storage.from_(SUPABASE_BUCKET).download(stage_path)
+        zip_path.write_bytes(raw)
         extracted = []
         total_uncompressed = 0
-        with zipfile.ZipFile(temp_zip) as zf:
-            for info in zf.infolist():
-                if info.is_dir(): continue
-                suffix = Path(info.filename).suffix.lower()
-                if suffix not in ('.mp3', '.ogg'): continue
+        with zipfile.ZipFile(zip_path) as zf:
+            infos = [i for i in zf.infolist() if not i.is_dir() and Path(i.filename).suffix.lower() in ('.mp3', '.ogg')]
+            if not infos: raise ValueError('No MP3 or OGG files were found in that ZIP.')
+            for index, info in enumerate(infos, 1):
                 if info.file_size > MAX_AUDIO_BYTES:
-                    raise HTTPException(413, f'{Path(info.filename).name} exceeds the configured per-recording limit ({MAX_AUDIO_BYTES // (1024*1024)} MB).')
+                    raise ValueError(f'{Path(info.filename).name} exceeds the per-recording limit ({MAX_AUDIO_BYTES // (1024*1024)} MB).')
                 total_uncompressed += info.file_size
-                if total_uncompressed > MAX_ZIP_BYTES: raise HTTPException(413, 'Extracted audio exceeds the 1 GB limit.')
+                if total_uncompressed > MAX_ZIP_BYTES: raise ValueError('Extracted audio exceeds the configured limit.')
                 safe_name = Path(info.filename).name
                 if not safe_name or safe_name.startswith('.'): continue
                 dest = work_dir / f'{uuid.uuid4().hex}_{safe_name}'
                 with zf.open(info) as src, dest.open('wb') as dst: shutil.copyfileobj(src, dst)
                 extracted.append((safe_name, dest))
-        if not extracted: raise HTTPException(400, 'No MP3 or OGG files were found in that ZIP.')
+                update_job(job_id, stage='Extracting ZIP', percent=round(index / max(len(infos),1) * 15), processed=index, total=len(infos), updated_at=datetime.now(timezone.utc).isoformat())
+        archive_id = job.get('archive_id') or str(uuid.uuid4())
+        title = job.get('title') or 'Call archive'
         now = datetime.now(timezone.utc).isoformat()
-        title = Path(file.filename).stem
-        fs.collection('archives').document(archive_id).set({'title': title, 'uploaded_at': now, 'count': len(extracted)})
-        for original, path in extracted:
+        fs.collection('archives').document(archive_id).set({'title': title, 'uploaded_at': now, 'count': len(extracted), 'status': 'processing'})
+        archive_created = True
+        for index, (original, path) in enumerate(extracted, 1):
+            final_path = path
+            if path.suffix.lower() == '.ogg':
+                update_job(job_id, stage=f'Converting OGG to MP3 ({index}/{len(extracted)})', percent=15 + round((index-1)/len(extracted)*65), processed=index-1, total=len(extracted), updated_at=datetime.now(timezone.utc).isoformat())
+                converted = path.with_suffix('.mp3')
+                result = subprocess.run(['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(path), '-vn', '-codec:a', 'libmp3lame', '-q:a', '3', str(converted)], capture_output=True, text=True, timeout=600)
+                if result.returncode != 0 or not converted.exists():
+                    raise RuntimeError(f'Could not convert {original}: {(result.stderr or "FFmpeg conversion failed")[-500:]}')
+                final_path = converted
             recording_id = str(uuid.uuid4())
-            storage_path = f'{archive_id}/{recording_id}{path.suffix.lower()}'
-            content_type = 'audio/ogg' if path.suffix.lower() == '.ogg' else 'audio/mpeg'
-            with path.open('rb') as audio_file:
-                supabase.storage.from_(SUPABASE_BUCKET).upload(storage_path, audio_file, {'content-type': content_type, 'upsert': 'false'})
+            storage_path = f'{archive_id}/{recording_id}.mp3' if final_path.suffix.lower()=='.mp3' else f'{archive_id}/{recording_id}{final_path.suffix.lower()}'
+            with final_path.open('rb') as audio_file:
+                supabase.storage.from_(SUPABASE_BUCKET).upload(storage_path, audio_file, {'content-type': 'audio/mpeg' if final_path.suffix.lower()=='.mp3' else 'audio/ogg', 'upsert': 'false'})
             uploaded_paths.append(storage_path)
             meta = parse_filename(original)
-            fs.collection('recordings').document(recording_id).set({
-                'archive_id': archive_id, 'filename': original, 'storage_path': storage_path,
-                'phone': meta['phone'], 'direction': meta['direction'], 'call_time': meta['call_time'],
-                'duration': get_duration(path)
-            })
-        return {'ok': True, 'archive_id': archive_id, 'title': title, 'count': len(extracted)}
-    except zipfile.BadZipFile:
-        raise HTTPException(400, 'That file is not a valid ZIP archive.')
+            fs.collection('recordings').document(recording_id).set({'archive_id': archive_id, 'filename': str(Path(original).with_suffix('.mp3').name) if path.suffix.lower()=='.ogg' else original, 'original_filename': original, 'storage_path': storage_path, 'phone': meta['phone'], 'direction': meta['direction'], 'call_time': meta['call_time'], 'duration': get_duration(final_path)})
+            update_job(job_id, stage='Saving recordings', percent=15 + round(index / len(extracted) * 80), processed=index, total=len(extracted), updated_at=datetime.now(timezone.utc).isoformat())
+        archive_ref(archive_id).update({'status': 'ready'})
+        update_job(job_id, status='complete', stage='Ready', percent=100, count=len(extracted), completed_at=datetime.now(timezone.utc).isoformat())
+    except Exception as exc:
+        if archive_created:
+            for object_path in uploaded_paths:
+                try: supabase.storage.from_(SUPABASE_BUCKET).remove([object_path])
+                except Exception: pass
+            for doc in fs.collection('recordings').where('archive_id', '==', job.get('archive_id')).stream(): doc.reference.delete()
+            archive_ref(job.get('archive_id')).delete()
+        update_job(job_id, status='failed', stage='Failed', error=str(exc), updated_at=datetime.now(timezone.utc).isoformat())
+    finally:
+        if stage_path:
+            try: supabase.storage.from_(SUPABASE_BUCKET).remove([stage_path])
+            except Exception: pass
+        zip_path.unlink(missing_ok=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        with JOB_LOCK: ACTIVE_JOBS.discard(job_id)
+
+
+@app.post('/api/admin/upload')
+async def upload_zip(request: Request, background_tasks: BackgroundTasks, file: UploadFile = File(...)):
+    require_role(request, 'admin')
+    if not file.filename or not file.filename.lower().endswith('.zip'):
+        raise HTTPException(400, 'Please upload a .zip file.')
+    job_id = str(uuid.uuid4())
+    archive_id = str(uuid.uuid4())
+    temp_zip = TMP_DIR / f'{job_id}.zip'
+    size = 0
+    try:
+        with temp_zip.open('wb') as out:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_ZIP_BYTES: raise HTTPException(413, 'ZIP exceeds the configured upload limit.')
+                out.write(chunk)
+        try:
+            with zipfile.ZipFile(temp_zip) as zf: zf.testzip()
+        except zipfile.BadZipFile:
+            raise HTTPException(400, 'That file is not a valid ZIP archive.')
+        staging_path = f'_staging/{job_id}.zip'
+        with temp_zip.open('rb') as zip_file:
+            supabase.storage.from_(SUPABASE_BUCKET).upload(staging_path, zip_file, {'content-type': 'application/zip', 'upsert': 'false'})
+        title = Path(file.filename).stem
+        job_data = {'archive_id': archive_id, 'title': title, 'filename': Path(file.filename).name, 'staging_path': staging_path, 'status': 'queued', 'stage': 'ZIP uploaded; waiting to process', 'percent': 0, 'created_at': datetime.now(timezone.utc).isoformat(), 'size': size}
+        fs.collection('upload_jobs').document(job_id).set(job_data)
+        background_tasks.add_task(process_upload_job, job_id)
+        return {'ok': True, 'job_id': job_id, 'title': title, 'uploaded': True, 'size': size}
     except HTTPException:
         raise
     except Exception as exc:
-        for object_path in uploaded_paths:
-            try: supabase.storage.from_(SUPABASE_BUCKET).remove([object_path])
-            except Exception: pass
-        for doc in fs.collection('recordings').where('archive_id', '==', archive_id).stream(): doc.reference.delete()
-        archive_ref(archive_id).delete()
-        raise HTTPException(500, f'Import failed: {exc}')
+        raise HTTPException(500, f'ZIP upload failed: {exc}')
     finally:
         temp_zip.unlink(missing_ok=True)
-        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@app.get('/api/admin/upload-jobs/{job_id}')
+def upload_job_status(job_id: str, request: Request):
+    require_role(request, 'admin')
+    doc = fs.collection('upload_jobs').document(job_id).get()
+    if not doc.exists: raise HTTPException(404, 'Upload job not found')
+    data = doc.to_dict()
+    return {k: data.get(k) for k in ('status','stage','percent','processed','total','count','error','created_at','updated_at','completed_at')}
+
+
+@app.on_event('startup')
+def resume_pending_uploads():
+    # Jobs are persisted in Firestore and source ZIPs live in Supabase, so a restart can resume them.
+    for doc in fs.collection('upload_jobs').where('status', 'in', ['queued', 'processing']).stream():
+        data = doc.to_dict() or {}
+        if data.get('staging_path'):
+            threading.Thread(target=process_upload_job, args=(doc.id,), daemon=True).start()
 
 @app.delete('/api/admin/archives/{archive_id}')
 def delete_archive(archive_id: str, request: Request):
